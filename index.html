@@ -293,8 +293,10 @@
         <button id="stopButton" class="stop" type="button" disabled>停止检测</button>
         <button id="standbyButton" class="stop" type="button" disabled>长期关机</button>
         <button id="clearButton" type="button">清空曲线</button>
+        <button id="exportButton" type="button" disabled>导出 CSV</button>
         <p id="message" class="message">请使用安卓 Chrome，并通过 HTTPS 打开本页。</p>
       </div>
+      <p class="footer-note">CSV 导出本次接收的全部有效数据。清空曲线或重新开始检测会重置记录，请先导出。</p>
       <details>
         <summary>BLE UUID 设置</summary>
         <div class="uuid-grid">
@@ -318,7 +320,7 @@
           <input id="sensorBias" type="number" value="100" min="-600" max="600" step="1" inputmode="numeric">
         </label>
         <label>采样周期 AMP_SAMPLE_PERIOD_S（ms）
-          <input id="samplePeriod" type="number" value="1000" min="2" max="30000" step="1" inputmode="numeric">
+          <input id="samplePeriod" type="number" value="1000" min="10" max="30000" step="1" inputmode="numeric">
         </label>
       </div>
       <div class="toolbar" style="margin-top: 11px">
@@ -397,6 +399,7 @@
       stopButton: document.getElementById('stopButton'),
       standbyButton: document.getElementById('standbyButton'),
       clearButton: document.getElementById('clearButton'),
+      exportButton: document.getElementById('exportButton'),
       serviceUuid: document.getElementById('serviceUuid'),
       characteristicUuid: document.getElementById('characteristicUuid'),
       controlCharacteristicUuid: document.getElementById('controlCharacteristicUuid'),
@@ -423,6 +426,7 @@
     let controlCharacteristic = null;
     let receiveBuffer = new Uint8Array(0);
     let plotData = [];
+    let recordedData = [];
     let validFrames = 0;
     let errorFrames = 0;
     let sequenceCounter = window.crypto && window.crypto.getRandomValues
@@ -783,8 +787,8 @@
         setParameterStatus('SensorBias必须在-600～600 mV范围内。', true);
         return;
       }
-      if (samplePeriod < 2 || samplePeriod > 30000) {
-        setParameterStatus('采样周期必须在2～30000 ms范围内。', true);
+      if (samplePeriod < 10 || samplePeriod > 30000) {
+        setParameterStatus('采样周期必须在10～30000 ms范围内。', true);
         return;
       }
 
@@ -953,7 +957,9 @@
       const extendedPoint = pointWrapOffset + point;
 
       validFrames += 1;
-      plotData.push({ point: extendedPoint, current });
+      const sample = { point: extendedPoint, current };
+      plotData.push(sample);
+      recordedData.push(sample);
       if (plotData.length > MAX_PLOT_POINTS) {
         plotData.splice(0, plotData.length - MAX_PLOT_POINTS);
       }
@@ -967,11 +973,37 @@
     function updateCounters() {
       elements.validValue.textContent = String(validFrames);
       elements.errorValue.textContent = String(errorFrames);
-      elements.pointCount.textContent = `${plotData.length} 个绘图点`;
+      elements.pointCount.textContent = `${plotData.length} 个绘图点 · 已记录 ${recordedData.length} 点`;
+      elements.exportButton.disabled = recordedData.length === 0;
+    }
+
+    function exportCsv() {
+      if (recordedData.length === 0) {
+        setMessage('当前没有可导出的采样数据。', true);
+        return;
+      }
+
+      const rows = ['point,current_nA'];
+      for (const sample of recordedData) {
+        rows.push(`${sample.point},${sample.current}`);
+      }
+      const blob = new Blob(['\uFEFF', rows.join('\r\n') + '\r\n'],
+        { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const timestamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+      link.href = url;
+      link.download = `AD5941_AMP_${timestamp}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setMessage(`已导出 ${recordedData.length} 个采样点。`);
     }
 
     function clearChart() {
       plotData = [];
+      recordedData = [];
       pointWrapOffset = 0;
       lastRawPoint = null;
       validFrames = 0;
@@ -1149,6 +1181,7 @@
     });
     elements.applyConfigButton.addEventListener('click', setAmpConfig);
     elements.clearButton.addEventListener('click', clearChart);
+    elements.exportButton.addEventListener('click', exportCsv);
     [elements.xMin, elements.xMax, elements.yMin, elements.yMax]
       .forEach(input => input.addEventListener('input', drawChart));
 
