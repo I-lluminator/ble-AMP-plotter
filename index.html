@@ -293,8 +293,10 @@
         <button id="stopButton" class="stop" type="button" disabled>停止检测</button>
         <button id="standbyButton" class="stop" type="button" disabled>长期关机</button>
         <button id="clearButton" type="button">清空曲线</button>
+        <button id="exportButton" type="button" disabled>导出 CSV</button>
         <p id="message" class="message">请使用安卓 Chrome，并通过 HTTPS 打开本页。</p>
       </div>
+      <p class="footer-note">CSV 导出本次接收的全部有效数据。清空曲线或重新开始检测会重置记录，请先导出。</p>
       <details>
         <summary>BLE UUID 设置</summary>
         <div class="uuid-grid">
@@ -333,6 +335,7 @@
       <div class="stat"><span class="stat-label">最新 current</span><strong id="currentValue" class="stat-value">—</strong></div>
       <div class="stat"><span class="stat-label">有效数据包</span><strong id="validValue" class="stat-value">0</strong></div>
       <div class="stat"><span class="stat-label">错误数据包</span><strong id="errorValue" class="stat-value">0</strong></div>
+      <div class="stat"><span class="stat-label">缺失点数（按 point）</span><strong id="missingValue" class="stat-value">0</strong></div>
     </section>
 
     <section class="panel chart-panel">
@@ -397,6 +400,7 @@
       stopButton: document.getElementById('stopButton'),
       standbyButton: document.getElementById('standbyButton'),
       clearButton: document.getElementById('clearButton'),
+      exportButton: document.getElementById('exportButton'),
       serviceUuid: document.getElementById('serviceUuid'),
       characteristicUuid: document.getElementById('characteristicUuid'),
       controlCharacteristicUuid: document.getElementById('controlCharacteristicUuid'),
@@ -409,6 +413,7 @@
       currentValue: document.getElementById('currentValue'),
       validValue: document.getElementById('validValue'),
       errorValue: document.getElementById('errorValue'),
+      missingValue: document.getElementById('missingValue'),
       pointCount: document.getElementById('pointCount'),
       xMin: document.getElementById('xMin'),
       xMax: document.getElementById('xMax'),
@@ -423,8 +428,11 @@
     let controlCharacteristic = null;
     let receiveBuffer = new Uint8Array(0);
     let plotData = [];
+    let recordedData = [];
     let validFrames = 0;
     let errorFrames = 0;
+    let missingPoints = 0;
+    let expectedInitialPoint = null;
     let sequenceCounter = window.crypto && window.crypto.getRandomValues
       ? window.crypto.getRandomValues(new Uint8Array(1))[0]
       : Date.now() & 0xFF;
@@ -692,7 +700,6 @@
         elements.startButton.disabled = true;
         const response = await sendProtocolCommand(COMMAND_START);
         measurementRunning = response.data[0] === 0x01;
-        clearChart();
         setMessage('STM32已确认开始安培法检测，正在等待电流数据。');
       } catch (error) {
         if (error.data && error.data[0] === 0x01) {
@@ -842,6 +849,12 @@
       const data = payload.slice(1);
 
       if (status === STATUS_OK) {
+        if (command === COMMAND_START) {
+          /* Reset synchronously at the ACK, before parsing any data that
+           * shares this notification. The awaiting UI resumes later. */
+          clearChart();
+          expectedInitialPoint = 0;
+        }
         request.resolve({ sequence, command, status, data });
       } else {
         const error = new Error(statusText(status));
@@ -889,7 +902,6 @@
           }
 
           const frame = receiveBuffer.slice(0, DATA_FRAME_LENGTH);
-          receiveBuffer = receiveBuffer.slice(DATA_FRAME_LENGTH);
 
           let checksum = 0;
           for (let index = 1; index <= 6; index += 1) {
@@ -898,10 +910,12 @@
 
           if (checksum !== frame[7]) {
             errorFrames += 1;
+            receiveBuffer = receiveBuffer.slice(1);
             updateCounters();
             continue;
           }
 
+          receiveBuffer = receiveBuffer.slice(DATA_FRAME_LENGTH);
           const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
           const point = view.getUint16(1, true);
           const current = view.getInt32(3, true);
@@ -909,6 +923,13 @@
           continue;
         }
 
+        if (receiveBuffer.length < 2) return;
+        if (receiveBuffer[1] !== FRAME_TYPE_RESPONSE) {
+          errorFrames += 1;
+          receiveBuffer = receiveBuffer.slice(1);
+          updateCounters();
+          continue;
+        }
         if (receiveBuffer.length < 5) return;
 
         const payloadLength = receiveBuffer[4];
@@ -930,30 +951,40 @@
         }
 
         const frame = receiveBuffer.slice(0, protocolLength);
-        receiveBuffer = receiveBuffer.slice(protocolLength);
         const crcIndex = 5 + payloadLength;
         const receivedCrc = frame[crcIndex] | (frame[crcIndex + 1] << 8);
         const calculatedCrc = crc16Ccitt(frame.subarray(1, crcIndex));
 
         if (receivedCrc !== calculatedCrc) {
           errorFrames += 1;
+          receiveBuffer = receiveBuffer.slice(1);
           updateCounters();
           continue;
         }
 
+        receiveBuffer = receiveBuffer.slice(protocolLength);
         handleProtocolResponse(frame);
       }
     }
 
     function acceptDataPoint(point, current) {
+      const previousPoint = lastRawPoint !== null
+        ? pointWrapOffset + lastRawPoint
+        : (expectedInitialPoint === null ? null : expectedInitialPoint - 1);
       if (lastRawPoint !== null && lastRawPoint > 60000 && point < 5000) {
         pointWrapOffset += 65536;
       }
       lastRawPoint = point;
       const extendedPoint = pointWrapOffset + point;
+      if (previousPoint !== null && extendedPoint > previousPoint + 1) {
+        missingPoints += extendedPoint - previousPoint - 1;
+      }
+      expectedInitialPoint = null;
 
       validFrames += 1;
-      plotData.push({ point: extendedPoint, current });
+      const sample = { point: extendedPoint, current };
+      plotData.push(sample);
+      recordedData.push(sample);
       if (plotData.length > MAX_PLOT_POINTS) {
         plotData.splice(0, plotData.length - MAX_PLOT_POINTS);
       }
@@ -967,15 +998,44 @@
     function updateCounters() {
       elements.validValue.textContent = String(validFrames);
       elements.errorValue.textContent = String(errorFrames);
-      elements.pointCount.textContent = `${plotData.length} 个绘图点`;
+      elements.missingValue.textContent = String(missingPoints);
+      elements.pointCount.textContent = `${plotData.length} 个绘图点 · 已记录 ${recordedData.length} 点`;
+      elements.exportButton.disabled = recordedData.length === 0;
+    }
+
+    function exportCsv() {
+      if (recordedData.length === 0) {
+        setMessage('当前没有可导出的采样数据。', true);
+        return;
+      }
+
+      const rows = ['point,current_nA'];
+      for (const sample of recordedData) {
+        rows.push(`${sample.point},${sample.current}`);
+      }
+      const blob = new Blob(['\uFEFF', rows.join('\r\n') + '\r\n'],
+        { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const timestamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+      link.href = url;
+      link.download = `AD5941_AMP_${timestamp}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setMessage(`已导出 ${recordedData.length} 个采样点。`);
     }
 
     function clearChart() {
       plotData = [];
+      recordedData = [];
       pointWrapOffset = 0;
       lastRawPoint = null;
       validFrames = 0;
       errorFrames = 0;
+      missingPoints = 0;
+      expectedInitialPoint = null;
       elements.pointValue.textContent = '—';
       elements.currentValue.textContent = '—';
       updateCounters();
@@ -1149,6 +1209,7 @@
     });
     elements.applyConfigButton.addEventListener('click', setAmpConfig);
     elements.clearButton.addEventListener('click', clearChart);
+    elements.exportButton.addEventListener('click', exportCsv);
     [elements.xMin, elements.xMax, elements.yMin, elements.yMax]
       .forEach(input => input.addEventListener('input', drawChart));
 
